@@ -3,7 +3,7 @@
 
 # Standard
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import count
 import threading
@@ -35,6 +35,7 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
 
 logger = init_logger(__name__)
 _l1_manager_ids = count()
+_NEVER_MS = 2**63 - 1
 
 # Upper bound for the count parameter in reserve_read / finish_read
 # to prevent a single call from holding the global lock for too long.
@@ -229,6 +230,18 @@ class BaseL1Manager(L1ManagerInterface):
         # Objects a prefetch read-locked for a request that has not consumed
         # them yet.
         self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
+        # Their total size is kept only once get_prefetch_locked_bytes is
+        # first called (an L2 admission check); until then these are the
+        # plain dict operations. The total is exact until the earliest TTL
+        # among them, the next time it is recounted.
+        self._track_prefetch: Callable[
+            [Iterable[tuple[ObjectKey, L1ObjectState]]], None
+        ] = self._prefetch_locked.update
+        self._untrack_prefetch: Callable[[ObjectKey, None], object] = (
+            self._prefetch_locked.pop
+        )
+        self._prefetch_locked_bytes = 0
+        self._prefetch_recount_at_ms = 0
         # Staging objects whose transfer left DMA potentially in flight (pinned);
         # withheld from the allocator until manager teardown.
         self._quarantined_objects: list[MemoryObj] = []
@@ -459,7 +472,7 @@ class BaseL1Manager(L1ManagerInterface):
                     key,
                 )
                 ret[key] = L1Error.KEY_IN_WRONG_STATE
-                self._prefetch_locked.pop(key, None)
+                self._untrack_prefetch(key, None)
                 continue
 
             # TODO(perf): support a count argument in
@@ -468,7 +481,7 @@ class BaseL1Manager(L1ManagerInterface):
             for _ in range(total):
                 entry.read_lock.unlock()
             if not entry.read_lock.is_locked():
-                self._prefetch_locked.pop(key, None)
+                self._untrack_prefetch(key, None)
             if entry.is_temporary and not entry.read_lock.is_locked():
                 need_to_free.append(entry.memory_obj)
                 need_to_free_keys.append(key)
@@ -842,7 +855,7 @@ class BaseL1Manager(L1ManagerInterface):
 
             need_to_free.append(entry.memory_obj)
             del self._objects[key]
-            self._prefetch_locked.pop(key, None)
+            self._untrack_prefetch(key, None)
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
 
@@ -934,7 +947,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
-            self._prefetch_locked.clear()
+            self._clear_prefetch_locked()
             for listener in self._registered_listeners:
                 listener.on_l1_keys_deleted_by_manager(all_keys)
             self._event_bus.publish(
@@ -972,7 +985,7 @@ class BaseL1Manager(L1ManagerInterface):
 
         for key in keys_to_clear:
             del self._objects[key]
-            self._prefetch_locked.pop(key, None)
+            self._untrack_prefetch(key, None)
 
         if keys_to_clear:
             self._free_and_report_deleted(keys_to_clear, objs_to_free)
@@ -1077,10 +1090,38 @@ class BaseL1Manager(L1ManagerInterface):
             keys: Keys of the locked objects. Keys that are not resident or
                 not read-locked are skipped.
         """
-        for key in keys:
-            entry = self._objects.get(key, None)
-            if entry is not None and entry.read_lock.is_locked():
-                self._prefetch_locked[key] = entry
+        self._track_prefetch(
+            (key, entry)
+            for key in keys
+            if (entry := self._objects.get(key, None)) is not None
+            and entry.read_lock.is_locked()
+        )
+
+    def _track_prefetch_counted(
+        self, entries: Iterable[tuple[ObjectKey, L1ObjectState]]
+    ) -> None:
+        for key, entry in entries:
+            old = self._prefetch_locked.get(key)
+            if old is entry:
+                continue
+            if old is not None:
+                self._prefetch_locked_bytes -= old.memory_obj.get_size()
+            self._prefetch_locked[key] = entry
+            self._prefetch_locked_bytes += entry.memory_obj.get_size()
+            deadline = entry.read_lock.deadline_ms()
+            if deadline is None:  # lapsed since it was locked
+                deadline = 0
+            self._prefetch_recount_at_ms = min(self._prefetch_recount_at_ms, deadline)
+
+    def _untrack_prefetch_counted(self, key: ObjectKey, _default: None) -> object:
+        entry = self._prefetch_locked.pop(key, None)
+        if entry is not None:
+            self._prefetch_locked_bytes -= entry.memory_obj.get_size()
+        return entry
+
+    def _clear_prefetch_locked(self) -> None:
+        self._prefetch_locked.clear()
+        self._prefetch_locked_bytes = 0
 
     @l1_mgr_synchronized
     def get_prefetch_locked_bytes(self) -> int:
@@ -1092,14 +1133,26 @@ class BaseL1Manager(L1ManagerInterface):
             read-locked. Part of :meth:`get_memory_usage`'s used bytes, and
             disjoint from :meth:`get_staging_memory_usage`.
         """
-        self._prefetch_locked = {
-            key: entry
-            for key, entry in self._prefetch_locked.items()
-            if self._objects.get(key, None) is entry and entry.read_lock.is_locked()
-        }
-        return sum(
-            entry.memory_obj.get_size() for entry in self._prefetch_locked.values()
-        )
+        if TTLLock.now_ms() >= self._prefetch_recount_at_ms:
+            self._recount_prefetch_locked()
+        return self._prefetch_locked_bytes
+
+    def _recount_prefetch_locked(self) -> None:
+        """Drop entries that lapsed or left L1, total the rest, note the
+        earliest TTL among them, and keep the total current from now on."""
+        total = 0
+        earliest = _NEVER_MS
+        for key, entry in list(self._prefetch_locked.items()):
+            deadline = entry.read_lock.deadline_ms()
+            if deadline is None or self._objects.get(key, None) is not entry:
+                del self._prefetch_locked[key]
+                continue
+            total += entry.memory_obj.get_size()
+            earliest = min(earliest, deadline)
+        self._prefetch_locked_bytes = total
+        self._prefetch_recount_at_ms = earliest
+        self._track_prefetch = self._track_prefetch_counted
+        self._untrack_prefetch = self._untrack_prefetch_counted
 
     def get_capacity_bytes(self) -> int:
         """Return the current declared L1 capacity in bytes.
@@ -1143,7 +1196,7 @@ class BaseL1Manager(L1ManagerInterface):
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
-            self._prefetch_locked.clear()
+            self._clear_prefetch_locked()
             self._quarantined_objects.clear()
             self._quarantined_bytes = 0
 

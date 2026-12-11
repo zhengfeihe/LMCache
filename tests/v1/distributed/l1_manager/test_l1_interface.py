@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+import time
 
 # Third Party
 import pytest
@@ -245,6 +246,42 @@ def test_prefetch_locked_bytes_follow_the_read_lock(l1: L1ManagerInterface) -> N
     assert l1.get_prefetch_locked_bytes() == size
     l1.delete([key(2)], force=True)
     assert l1.get_prefetch_locked_bytes() == 0
+
+
+def test_prefetch_locked_bytes_end_when_a_renewed_read_lock_lapses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a 1 s read TTL: the prefetch locks at 0 s and another reader at
+    0.25 s, so the lock lapses at 1.25 s. It still counts at 1.05 s, and the
+    first call after 1.25 s no longer counts it."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    l1 = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name=""),
+            read_ttl_seconds=1,
+        )
+    )
+    try:
+        l1.reserve_write([key(6)], [False], LAYOUT, tag="pf")
+        start = time.monotonic()
+        l1.finish_write_and_reserve_read([key(6)], tag="pf")
+        l1.track_prefetch_locked([key(6)])
+        size = l1.get_prefetch_locked_bytes()
+        assert size > 0
+
+        time.sleep(max(0.0, start + 0.25 - time.monotonic()))
+        assert l1.reserve_read([key(6)])[key(6)][0] is L1Error.SUCCESS
+        time.sleep(max(0.0, start + 1.05 - time.monotonic()))
+        assert l1.get_prefetch_locked_bytes() == size
+        time.sleep(max(0.0, start + 1.5 - time.monotonic()))
+        assert l1.get_prefetch_locked_bytes() == 0
+    finally:
+        l1.close()
 
 
 def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> None:

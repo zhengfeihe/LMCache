@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 namespace lmcache {
 namespace lmcache_native {
@@ -62,14 +63,21 @@ class TTLLock {
    */
   void reset();
 
+  /**
+   * @brief When the lock lapses by TTL, in now_ms() milliseconds, or
+   * std::nullopt if it is not held.
+   */
+  std::optional<int64_t> deadline_ms() const;
+
+  /**
+   * @brief Current time in milliseconds on the clock the TTL is measured
+   * with.
+   */
+  static int64_t now_ms();
+
  private:
   using Clock = std::chrono::steady_clock;
   using TimePoint = std::chrono::time_point<Clock>;
-
-  /**
-   * @brief Get the current timestamp in milliseconds since epoch.
-   */
-  static int64_t now_ms();
 
   /**
    * @brief Convert TimePoint to milliseconds since epoch.

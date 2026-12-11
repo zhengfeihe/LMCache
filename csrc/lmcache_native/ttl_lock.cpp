@@ -74,6 +74,16 @@ bool TTLLock::is_locked() const {
   return (counter > 0) && (current_time < expiration);
 }
 
+std::optional<int64_t> TTLLock::deadline_ms() const {
+  int64_t current_time = now_ms();
+  int64_t expiration = expiration_ms_.load(std::memory_order_acquire);
+  int64_t counter = counter_.load(std::memory_order_acquire);
+  if (counter > 0 && current_time < expiration) {
+    return expiration;
+  }
+  return std::nullopt;
+}
+
 void TTLLock::reset() {
   counter_.store(0, std::memory_order_seq_cst);
   expiration_ms_.store(0, std::memory_order_seq_cst);

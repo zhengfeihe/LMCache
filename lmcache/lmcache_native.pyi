@@ -129,6 +129,16 @@ class TTLLock:
         """Reset the lock to initial state (counter = 0, TTL expired)."""
         ...
 
+    def deadline_ms(self) -> int | None:
+        """Return when the lock lapses by TTL, in :meth:`now_ms` milliseconds,
+        or None if it is not held."""
+        ...
+
+    @staticmethod
+    def now_ms() -> int:
+        """Current time in milliseconds on the clock the TTL is measured with."""
+        ...
+
 class Bitmap:
     """
     A bitmap for tracking the state of L2 storage operation results.

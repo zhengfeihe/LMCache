@@ -182,7 +182,12 @@ PYBIND11_MODULE(lmcache_native, m) {
       .def("is_locked", &TTLLock::is_locked,
            "Check if the lock is held (counter > 0 and TTL not expired).")
       .def("reset", &TTLLock::reset,
-           "Reset the lock to initial state (counter = 0, TTL expired).");
+           "Reset the lock to initial state (counter = 0, TTL expired).")
+      .def("deadline_ms", &TTLLock::deadline_ms,
+           "Return when the lock lapses by TTL, in now_ms() milliseconds, "
+           "or None if it is not held.")
+      .def_static("now_ms", &TTLLock::now_ms,
+                  "Current time in milliseconds on the TTL clock.");
 
   py::class_<Bitmap>(m, "Bitmap")
       .def(py::init<size_t>(), py::arg("size"),

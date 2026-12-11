@@ -75,7 +75,7 @@ class DramL1Manager(BaseL1Manager, L1PrefetchProbe):
                 for _ in range(count):
                     entry.read_lock.unlock()
             raise
-        self._prefetch_locked.update(zip(reserved, entries, strict=True))
+        self._track_prefetch(zip(reserved, entries, strict=True))
         return positions
 
     @property

@@ -452,3 +452,33 @@ class TestTTLLockEdgeCases:
 
         assert not lock1.is_locked()
         assert lock2.is_locked()
+
+
+class TestTTLLockDeadline:
+    def test_deadline_follows_the_latest_lock(self):
+        lock = TTLLock(1)
+        assert lock.deadline_ms() is None
+
+        lock.lock()
+        first = lock.deadline_ms()
+        assert first is not None
+        assert 0 < first - TTLLock.now_ms() <= 1000
+
+        time.sleep(0.05)
+        lock.lock()
+        second = lock.deadline_ms()
+        assert second is not None and second > first
+
+        lock.unlock()
+        assert lock.deadline_ms() == second  # still held by one reader
+        lock.unlock()
+        assert lock.deadline_ms() is None
+
+    def test_deadline_is_none_once_the_ttl_lapses(self):
+        lock = TTLLock(1)
+        lock.lock()
+        deadline = lock.deadline_ms()
+        assert deadline is not None
+        time.sleep(max(0.0, (deadline - TTLLock.now_ms()) / 1000) + 0.05)
+        assert lock.deadline_ms() is None
+        assert not lock.is_locked()
